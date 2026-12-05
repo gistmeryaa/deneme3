@@ -13,124 +13,148 @@ from collections import deque
 
 # ===================== AYARLAR =====================
 RTMP_URL = "rtmp://ssh101.bozztv.com:1935/ssh101"
-STREAM_KEY = os.getenv("STREAM_KEY") or "max"
+STREAM_KEY = os.getenv("STREAM_KEY") or "maxtv"
 RTMP_SERVER = f"{RTMP_URL}/{STREAM_KEY}"
 
 M3U_URL = os.getenv("M3U_URL") or "https://raw.githubusercontent.com/gistmeryaa/0101/refs/heads/main/deneme.m3u"
-LOGO_URL = os.getenv("LOGO_URL") or "https://raw.githubusercontent.com/gistmedya/0101/refs/heads/main/1791047356035.png"
+LOGO_URL = os.getenv("LOGO_URL") or "https://raw.githubusercontent.com/gistmeryaa/0101/refs/heads/main/file_000000007be48210a068edefa7260629.png"
 
-STATE_FILE_NAME = os.getenv("STATE_FILE_NAME", "maxdizi.json")
+STATE_FILE_NAME = os.getenv("STATE_FILE_NAME", "fixtv.json")
 GITHUB_STEP_SUMMARY = os.getenv("GITHUB_STEP_SUMMARY")
 
 STREAM_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 STREAM_REFERER = "https://vidmody.com/"
 
-LOGO_OPACITY = float(os.getenv("LOGO_OPACITY", "1.0"))
-TEXT_OPACITY = float(os.getenv("TEXT_OPACITY", "1.0"))
+# Logo ve yazı opaklık ayarları (0.0 - 1.0 arası)
+LOGO_OPACITY = float(os.getenv("LOGO_OPACITY", "0.4"))
+TEXT_OPACITY = float(os.getenv("TEXT_OPACITY", "0.5"))
 BOLD_FONT_PATH = os.getenv("BOLD_FONT_PATH", "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf")
 
-DECODER_THREADS = os.getenv("DECODER_THREADS", "2")
-WATCHDOG_TIMEOUT_SECONDS = int(os.getenv("WATCHDOG_TIMEOUT_SECONDS", "45"))
-LINK_CHANGE_REWIND_SECONDS = int(os.getenv("LINK_CHANGE_REWIND_SECONDS", "15"))
+# Ekranın altındaki kayan yazı metni
+TICKER_TEXT = ""
 
 
 def format_hms(total_seconds):
-    total_seconds = max(0, int(total_seconds))
+    """Saniyeyi SS:DD:SS formatına çevirir."""
+    total_seconds = int(total_seconds)
     hrs = total_seconds // 3600
     mins = (total_seconds % 3600) // 60
     secs = total_seconds % 60
     return f"{hrs:02d}:{mins:02d}:{secs:02d}"
 
 
-def get_highest_quality_hls_link(url):
-    if not url.endswith('.m3u8') and '.m3u8?' not in url:
-        return url
+# ===================== KALICI RTMP YAYINCISI =====================
+class RtmpPublisher:
+    """
+    RTMP sunucusuna SÜREKLİ bağlı kalan tek bir FFmpeg süreci.
+    Filmleri kodlayan FFmpeg süreçleri çıktılarını (MPEG-TS) bu sürecin stdin'ine yazar.
+    Film değişince sadece kodlayıcı süreç yenilenir; RTMP bağlantısı hiç kapanmaz.
+    """
 
-    try:
-        headers = {'User-Agent': STREAM_USER_AGENT, 'Referer': STREAM_REFERER}
-        res = requests.get(url, headers=headers, timeout=5)
-        if res.status_code == 200 and '#EXTM3U' in res.text:
-            lines = res.text.splitlines()
-            best_url = None
-            max_bandwidth = 0
-            base_url = url.rsplit('/', 1)[0] + '/'
+    def __init__(self):
+        self.proc = None
+        self.started_at = 0.0
+        self.tail = deque(maxlen=30)
 
-            for i, line in enumerate(lines):
-                if line.startswith('#EXT-X-STREAM-INF'):
-                    bw_match = re.search(r'BANDWIDTH=(\d+)', line)
-                    bw = int(bw_match.group(1)) if bw_match else 0
+    def alive(self):
+        return self.proc is not None and self.proc.poll() is None
 
-                    if i + 1 < len(lines):
-                        sub_url = lines[i + 1].strip()
-                        if not sub_url.startswith('http'):
-                            sub_url = base_url + sub_url
+    def ensure_running(self):
+        if self.alive():
+            return
+        self.stop()
+        cmd = [
+            'ffmpeg', '-hide_banner', '-loglevel', 'warning',
+            '-fflags', '+genpts',
+            '-analyzeduration', '3000000',
+            '-probesize', '3000000',
+            '-f', 'mpegts', '-i', 'pipe:0',
+            '-c', 'copy',
+            '-bsf:a', 'aac_adtstoasc',
+            '-flvflags', 'no_duration_filesize',
+            '-f', 'flv',
+            RTMP_SERVER
+        ]
+        print(f"📡 Kalıcı RTMP yayıncısı başlatılıyor => {RTMP_SERVER}")
+        self.proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            bufsize=0
+        )
+        self.started_at = time.time()
+        threading.Thread(target=self._drain, args=(self.proc,), daemon=True).start()
 
-                        if bw > max_bandwidth:
-                            max_bandwidth = bw
-                            best_url = sub_url
+    def _drain(self, proc):
+        try:
+            for raw in iter(proc.stderr.readline, b''):
+                self.tail.append(raw.decode('utf-8', 'replace').rstrip())
+        except Exception:
+            pass
 
-            if best_url:
-                return best_url
-    except Exception as e:
-        print(f"⚠️ HLS Kalite ayrıştırma hatası: {e}")
+    def clock(self):
+        """Yayıncı başladığından beri geçen gerçek süre (zaman damgası sürekliliği için)."""
+        return time.time() - self.started_at
 
-    return url
+    def stop(self):
+        if self.proc is None:
+            return
+        try:
+            self.proc.stdin.close()
+        except Exception:
+            pass
+        try:
+            if self.proc.poll() is None:
+                self.proc.kill()
+            self.proc.wait(timeout=5)
+        except Exception:
+            pass
+        self.proc = None
 
 
-def get_video_duration_ffprobe(video_url):
-    cmd = [
-        'ffprobe',
-        '-v', 'error',
-        '-allowed_extensions', 'ALL',
-        '-analyzeduration', '10000000',
-        '-probesize', '10000000',
-        '-select_streams', 'v:0',
-        '-show_entries', 'format=duration',
-        '-of', 'default=noprint_wrappers=1:nokey=1',
-        '-headers', f"User-Agent: {STREAM_USER_AGENT}\r\nReferer: {STREAM_REFERER}\r\n",
-        video_url
-    ]
-    try:
-        output = subprocess.check_output(cmd, stderr=subprocess.STDOUT, timeout=8).decode('utf-8').strip()
-        duration = float(output)
-        if duration > 0:
-            return duration
-    except Exception as e:
-        print(f"⚠️ ffprobe ile süre okunamadı: {e}")
-    return 0.0
+publisher = RtmpPublisher()
 
 
 def get_local_state():
+    """Yerel state dosyasından son durumu okur (indeks, saniye, o an oynayan linkin URL'si)."""
     if os.path.exists(STATE_FILE_NAME):
         if os.path.getsize(STATE_FILE_NAME) == 0:
-            return 0, 0, "", ""
+            print(f"⚠️ Yerel state dosyası boş ({STATE_FILE_NAME}), 0'dan başlanıyor.")
+            return 0, 0, ""
         try:
             with open(STATE_FILE_NAME, "r", encoding="utf-8") as f:
                 data = json.load(f)
-                return data.get("last_index", 0), data.get("last_seconds", 0), data.get("last_url", ""), data.get("last_title", "")
+                idx = data.get("last_index", 0)
+                sec = data.get("last_seconds", 0)
+                url = data.get("last_url", "")
+                print(f"✅ Yerel state okundu ({STATE_FILE_NAME}) => İndeks: {idx}, Saniye: {sec}")
+                return idx, sec, url
         except Exception as e:
             print(f"⚠️ Yerel state okuma hatası: {e}")
-    return 0, 0, "", ""
+    else:
+        print(f"ℹ️ Yerel state dosyası bulunamadı, 0'dan başlanıyor.")
+    return 0, 0, ""
 
 
-def update_local_state(index, seconds, url="", title=""):
+def update_local_state(index, seconds, url=""):
+    """Son konumu (indeks, saniye) ve o an oynayan linkin URL'sini yerel state dosyasına kaydeder."""
     try:
-        data = {
-            "last_index": int(index),
-            "last_seconds": int(seconds),
-            "last_url": url,
-            "last_title": title,
-        }
+        data = {"last_index": int(index), "last_seconds": int(seconds), "last_url": url}
         with open(STATE_FILE_NAME, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, indent=2)
+        print(f"💾 Konum yerel dosyaya kaydedildi => İndeks: {index}, Saniye: {int(seconds)}")
     except Exception as e:
         print(f"⚠️ Yerel state yazma hatası: {e}")
 
 
 def get_m3u_playlist(m3u_url):
     try:
-        headers = {'User-Agent': STREAM_USER_AGENT, 'Referer': STREAM_REFERER}
-        response = requests.get(m3u_url, headers=headers, timeout=10)
+        headers = {
+            'User-Agent': STREAM_USER_AGENT,
+            'Referer': STREAM_REFERER
+        }
+        response = requests.get(m3u_url, headers=headers, timeout=15)
         if response.status_code == 200:
             lines = response.text.splitlines()
             playlist = []
@@ -155,30 +179,22 @@ def get_m3u_playlist(m3u_url):
 def download_logo():
     headers = {'User-Agent': STREAM_USER_AGENT}
     try:
-        response = requests.get(LOGO_URL, headers=headers, timeout=10)
+        response = requests.get(LOGO_URL, headers=headers, timeout=15)
         if response.status_code == 200 and len(response.content) > 0:
             with open('logo.png', 'wb') as f:
                 f.write(response.content)
-            print("✅ Logo başarıyla indirildi.")
+            print("✅ 1. Logo başarıyla indirildi.")
     except Exception as e:
-        print(f"⚠️ Logo indirme hatası: {e}")
+        print(f"⚠️ 1. Logo indirme hatası: {e}")
 
 
 def write_title_file(title):
+    """Şu an oynayan içeriğin adını, drawtext filtresinin okuyacağı dosyaya yazar."""
     try:
         with open('title.txt', 'w', encoding='utf-8') as f:
             f.write(title)
     except Exception as e:
         print(f"⚠️ Başlık dosyası yazma hatası: {e}")
-
-
-def write_remaining_time_file(remaining_seconds):
-    try:
-        formatted = format_hms(remaining_seconds)
-        with open('time.txt', 'w', encoding='utf-8') as f:
-            f.write(formatted)
-    except Exception as e:
-        print(f"⚠️ Kalan süre dosyası yazma hatası: {e}")
 
 
 def print_dashboard(title, index, playlist_len, seconds, status="🟢 Yayında"):
@@ -211,52 +227,49 @@ def write_step_summary(title, index, playlist_len, seconds, status="🟢 Yayınd
 
 
 def start_m3u_stream():
+    print(f"🔧 Kullanılan M3U   : {M3U_URL}")
+    print(f"🔧 Kullanılan Logo 1: {LOGO_URL}")
+    print(f"🔧 State dosyası    : {STATE_FILE_NAME}")
+    print(f"🔧 RTMP hedefi      : {RTMP_SERVER}")
+
     download_logo()
 
-    current_index, last_seconds, last_url, last_title = get_local_state()
+    current_index, last_seconds, last_url = get_local_state()
 
     consecutive_fast_failures = 0
     FAST_FAIL_THRESHOLD_SECONDS = 20
+    MAX_RETRY_DELAY_SECONDS = 120
 
     while True:
         playlist = get_m3u_playlist(M3U_URL)
         if not playlist:
-            time.sleep(2)
+            time.sleep(10)
             continue
 
         if current_index >= len(playlist):
             current_index = 0
             last_seconds = 0
             last_url = ""
-            last_title = ""
 
         current_item = playlist[current_index]
         target_stream_url = current_item["url"]
         film_title = current_item["title"]
 
         if last_seconds > 0 and last_url and target_stream_url != last_url:
-            if last_title and film_title == last_title:
-                last_seconds = max(0, last_seconds - LINK_CHANGE_REWIND_SECONDS)
-            else:
-                last_seconds = 0
+            print(f"🔄 Bu sıradaki ({current_index + 1}) içeriğin linki değişmiş, video baştan başlatılacak.")
+            print(f"   Eski link: {last_url}")
+            print(f"   Yeni link: {target_stream_url}")
+            last_seconds = 0
 
         last_url = target_stream_url
-        last_title = film_title
 
         write_title_file(film_title)
 
-        # En yüksek kalite HLS adresi
-        real_stream_url = get_highest_quality_hls_link(target_stream_url)
-
-        probe_url = real_stream_url.split(";")[0].strip() if ";" in real_stream_url else real_stream_url
-        total_duration_sec = get_video_duration_ffprobe(probe_url)
-
-        initial_remaining = max(0, total_duration_sec - last_seconds) if total_duration_sec > 0 else 0
-        write_remaining_time_file(initial_remaining)
-
         print("=" * 60)
-        print(f"📺 Oynatılan Film: {film_title}")
-        print("⚡ Yıldırım Hızında Bağlantı Kuruluyor...")
+        print("📺 Maxanimasyon Canlı Aktarım Yayını (1080p 25fps - 2500k) Başlatılıyor")
+        print(f"🎬 Oynatılan İçerik  : {film_title}")
+        print(f"⏱️ Başlangıç Saniyesi: {last_seconds}")
+        print(f"🚀 Hedef RTMP       : {RTMP_SERVER}")
 
         headers_arg = (
             f"User-Agent: {STREAM_USER_AGENT}\r\n"
@@ -264,103 +277,119 @@ def start_m3u_stream():
             f"Origin: https://vidmody.com\r\n"
         )
 
-        # Hızlı başlatma ve minimal gecikme parametreleri eklendi
+        ss_arg = ['-ss', str(last_seconds)] if last_seconds > 0 else []
+
         input_options = [
-            '-re',
             '-headers', headers_arg,
             '-protocol_whitelist', 'file,http,https,tcp,tls,crypto',
             '-err_detect', 'ignore_err',
-            '-fflags', '+genpts+discardcorrupt+fastseek+nobuffer',
-            '-allowed_extensions', 'ALL',
-            '-thread_queue_size', '1024',
-            '-max_interleave_delta', '0',
-            '-analyzeduration', '5000000',
-            '-probesize', '5000000',
+            '-analyzeduration', '10000000',
+            '-probesize', '10000000',
             '-reconnect', '1',
             '-reconnect_at_eof', '1',
             '-reconnect_streamed', '1',
-            '-reconnect_delay_max', '2',
-            '-rw_timeout', '5000000',
-            '-threads', DECODER_THREADS,
+            '-reconnect_delay_max', '10',
+            '-rw_timeout', '10000000'
         ]
 
-        seek_args = ['-ss', str(last_seconds)] if last_seconds > 0 else []
-
-        if ";" in real_stream_url:
-            video_url, audio_url = real_stream_url.split(";", 1)
+        if ";" in target_stream_url:
+            video_url, audio_url = target_stream_url.split(";", 1)
             video_url = video_url.strip()
             audio_url = audio_url.strip()
 
+            print(f"🎥 Video Bağlantısı : {video_url}")
+            print(f"🔊 Ses Bağlantısı   : {audio_url}")
+
             input_args = (
-                input_options + seek_args + ['-i', video_url] +
-                input_options + seek_args + ['-i', audio_url]
+                input_options + ss_arg + ['-re', '-i', video_url] +
+                input_options + ss_arg + ['-re', '-i', audio_url]
             )
+            audio_map = ['-map', '1:a:0?']
             logo1_input_index = 2
         else:
-            input_args = input_options + seek_args + ['-i', real_stream_url]
+            print(f"📡 Kaynak Yayın     : {target_stream_url}")
+            input_args = input_options + ss_arg + ['-re', '-i', target_stream_url]
+            audio_map = ['-map', '0:a:0?']
             logo1_input_index = 1
+
+        print("=" * 60)
 
         print_dashboard(film_title, current_index, len(playlist), last_seconds, status="🟡 Başlatılıyor")
         write_step_summary(film_title, current_index, len(playlist), last_seconds, status="🟡 Başlatılıyor")
 
         has_logo1 = os.path.exists('logo.png') and os.path.getsize('logo.png') > 0
 
+        # Film başlığı yazısı (Kayan yazının üstünde hizalandı)
         title_drawtext = (
             f"drawtext=textfile='title.txt':reload=1:fontfile='{BOLD_FONT_PATH}':"
-            f"fontcolor=white@{TEXT_OPACITY}:fontsize=19:"
-            f"x=w-tw-20:y=h-th-20"
+            f"fontcolor=white@{TEXT_OPACITY}:fontsize=30:"
+            f"x=80:y=main_h-th-80"
         )
 
-        time_drawtext = (
-            f"drawtext=textfile='time.txt':reload=1:fontfile='{BOLD_FONT_PATH}':"
-            f"fontcolor=white@{TEXT_OPACITY}:fontsize=18:"
-            f"x=20:y=h-th-20"
+        # Kayan yazı ve siyah arka plan bandı
+        ticker_drawtext = (
+            f"drawtext=text='{TICKER_TEXT}':fontfile='{BOLD_FONT_PATH}':"
+            f"fontcolor=white:fontsize=0:"
+            f"box=1:boxcolor=black@0.0:boxborderw=10:"
+            f"x='w-mod(t*0\, w+tw)':y=h-th-20"
         )
 
         if has_logo1:
             logo_inputs = ['-i', 'logo.png']
             filter_str = (
-                '[0:v]scale=1920:1080:flags=bicubic,setdar=16/9,fps=25[main];'
-                f'[{logo1_input_index}:v]scale=-2:85,format=rgba,'
+                '[0:v]scale=1920:1080:force_original_aspect_ratio=decrease,'
+                'pad=1920:1080:(ow-iw)/2:(oh-ih)/2:black,fps=25[main];'
+                f'[{logo1_input_index}:v]scale=-2:91,format=rgba,'
                 f'colorchannelmixer=aa={LOGO_OPACITY}[logo1];'
-                '[main][logo1]overlay=50:50[tmp1];'
+                '[main][logo1]overlay=main_w-overlay_w-104:80[tmp1];'
                 f'[tmp1]{title_drawtext}[tmp2];'
-                f'[tmp2]{time_drawtext}[v]'
+                f'[tmp2]{ticker_drawtext}[v]'
             )
         else:
             logo_inputs = []
             filter_str = (
-                '[0:v]scale=1920:1080:flags=bicubic,setdar=16/9,fps=25[main];'
-                f'[main]{title_drawtext}[tmp2];'
-                f'[tmp2]{time_drawtext}[v]'
+                '[0:v]scale=1920:1080:force_original_aspect_ratio=decrease,'
+                'pad=1920:1080:(ow-iw)/2:(oh-ih)/2:black,fps=25[main];'
+                f'[main]{title_drawtext}[tmp1];'
+                f'[tmp1]{ticker_drawtext}[v]'
             )
+
+        # Kalıcı yayıncı ölmüşse (gerçek bir kopma) yeniden başlat
+        publisher.ensure_running()
+
+        # Zaman damgaları filmler arasında kesintisiz ilerlesin diye
+        # yayıncının başlangıcından beri geçen gerçek süre kadar kaydırılır.
+        ts_offset = publisher.clock() + 1.0
 
         command = [
             'ffmpeg'
         ] + input_args + logo_inputs + [
             '-filter_complex', filter_str,
-            '-map', '[v]',
-            '-map', '1:a:0?' if ";" in real_stream_url else '0:a:0?',
+            '-map', '[v]'
+        ] + audio_map + [
             '-c:v', 'libx264',
-            '-preset', 'ultrafast',       # En hızlı geçiş ve sıfır yükleme süresi için
-            '-tune', 'zerolatency',       # Anlık aktarım için gecikmeyi sıfırlama
+            '-preset', 'veryfast',
             '-pix_fmt', 'yuv420p',
             '-r', '25',
             '-b:v', '2500k',
             '-maxrate', '2500k',
-            '-bufsize', '2500k',
+            '-bufsize', '3000k',
             '-g', '50',
             '-c:a', 'aac',
             '-b:a', '128k',
             '-ac', '2',
             '-ar', '44100',
-            '-flvflags', 'no_duration_filesize', # RTMP paketlerini bekletmeden anında yolla
-            '-f', 'flv',
-            RTMP_SERVER
+            '-output_ts_offset', f'{ts_offset:.3f}',
+            '-flush_packets', '1',
+            '-f', 'mpegts',
+            'pipe:1'
         ]
+
+        print("▶ FFmpeg başlatıldı, 1080p 25fps @ 2500k yayın iletiliyor...")
 
         process = subprocess.Popen(
             command,
+            stdout=publisher.proc.stdin,   # Çıktı kalıcı yayıncıya akar; bu süreç bitince boru kapanmaz
             stderr=subprocess.PIPE,
             universal_newlines=True
         )
@@ -369,21 +398,6 @@ def start_m3u_stream():
         last_dashboard_time = time.time()
         current_stream_seconds = last_seconds
         stderr_tail = deque(maxlen=40)
-        last_progress_time = [time.time()]
-
-        def _watchdog(proc=process, progress_ref=last_progress_time):
-            while proc.poll() is None:
-                time.sleep(3)
-                if time.time() - progress_ref[0] > WATCHDOG_TIMEOUT_SECONDS:
-                    print(f"🚨 Watchdog: İlerleme durdu. Hızlıca yeniden başlatılıyor.")
-                    try:
-                        proc.kill()
-                    except Exception:
-                        pass
-                    break
-
-        watchdog_thread = threading.Thread(target=_watchdog, daemon=True)
-        watchdog_thread.start()
 
         while True:
             line = process.stderr.readline()
@@ -400,17 +414,10 @@ def start_m3u_stream():
                     played_seconds = int(hrs) * 3600 + int(mins) * 60 + float(secs)
                     current_stream_seconds = last_seconds + played_seconds
 
-                    if total_duration_sec > 0:
-                        remaining_seconds = max(0, total_duration_sec - current_stream_seconds)
-                        write_remaining_time_file(remaining_seconds)
-                    else:
-                        write_remaining_time_file(current_stream_seconds)
-
                     now = time.time()
-                    last_progress_time[0] = now
 
                     if now - last_save_time > 30:
-                        update_local_state(current_index, current_stream_seconds, target_stream_url, film_title)
+                        update_local_state(current_index, current_stream_seconds, target_stream_url)
                         last_save_time = now
 
                     if now - last_dashboard_time > 30:
@@ -419,37 +426,42 @@ def start_m3u_stream():
                         last_dashboard_time = now
 
         if process.returncode == 0:
-            print("⚡ Film bitti, anında sonraki filme geçiliyor...")
+            print("✅ İçerik bitti, sıradakine geçiliyor.")
+            write_step_summary(film_title, current_index, len(playlist), current_stream_seconds, status="✅ Bitti, sıradakine geçiliyor")
             current_index += 1
             last_seconds = 0
             last_url = ""
-            last_title = ""
-            update_local_state(current_index, 0, "", "")
+            update_local_state(current_index, 0, "")
             consecutive_fast_failures = 0
-            # Bekleme süresi 0 yapıldı, sıradaki filme anında bağlanacak
-            time.sleep(0.1)
         else:
-            print(f"⚠️ Yayın koptu (Return Code: {process.returncode}). Yeniden deneniyor...")
+            print(f"⚠️ Yayın koptu (Return Code: {process.returncode}). Aynı saniyeden tekrar denenecek.")
+            if stderr_tail:
+                print("🧾 FFmpeg son log satırları:")
+                for tail_line in stderr_tail:
+                    print(f"   {tail_line}")
+            write_step_summary(film_title, current_index, len(playlist), current_stream_seconds, status="🔴 Bağlantı koptu, tekrar denenecek")
             duration_this_attempt = current_stream_seconds - last_seconds
             if duration_this_attempt < FAST_FAIL_THRESHOLD_SECONDS:
                 consecutive_fast_failures += 1
             else:
                 consecutive_fast_failures = 0
+            last_seconds = current_stream_seconds
+            last_url = target_stream_url
+            update_local_state(current_index, last_seconds, last_url)
 
-            if consecutive_fast_failures >= 3:
-                current_index += 1
-                last_seconds = 0
-                last_url = ""
-                last_title = ""
-                consecutive_fast_failures = 0
-                update_local_state(current_index, 0, "", "")
-                time.sleep(0.5)
-            else:
-                last_seconds = current_stream_seconds
-                last_url = target_stream_url
-                update_local_state(current_index, last_seconds, last_url, film_title)
-                time.sleep(0.5)
+        if consecutive_fast_failures > 0:
+            retry_delay = min(5 * (2 ** consecutive_fast_failures), MAX_RETRY_DELAY_SECONDS)
+        else:
+            retry_delay = 5
+
+        print(f"⚠️ {retry_delay} saniye sonra tekrar bağlanılıyor...")
+        time.sleep(retry_delay)
 
 
 if __name__ == "__main__":
-    start_m3u_stream()
+    try:
+        start_m3u_stream()
+    except KeyboardInterrupt:
+        print("\n🛑 Durduruluyor...")
+    finally:
+        publisher.stop()
