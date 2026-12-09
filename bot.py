@@ -116,7 +116,39 @@ class RtmpPublisher:
 
 
 publisher = RtmpPublisher()
-_live_state = {"index": 0, "seconds": 0, "url": "", "title": "", "proc": None}
+_live_state = {"index": 0, "seconds": 0, "url": "", "title": "", "proc": None, "pre": None}
+
+
+def _drain_pipe(proc, tail):
+    try:
+        for raw in iter(proc.stderr.readline, b''):
+            tail.append(raw.decode('utf-8', 'replace').rstrip())
+    except Exception:
+        pass
+
+
+# Kalıcı bilgiler (state dosyasında saklanır, yeniden başlatınca tekrar öğrenmeye gerek kalmaz)
+no_ss_urls = set()      # Giriş tarafında -ss desteklemeyen linkler
+duration_cache = {}     # Link -> film toplam süresi (saniye)
+
+
+def load_extra_state():
+    if not os.path.exists(STATE_FILE_NAME) or os.path.getsize(STATE_FILE_NAME) == 0:
+        return
+    try:
+        with open(STATE_FILE_NAME, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        for u in data.get("no_ss_urls", []):
+            if isinstance(u, str):
+                no_ss_urls.add(u)
+        for u, d in data.get("durations", {}).items():
+            try:
+                duration_cache[u] = float(d)
+            except Exception:
+                pass
+        print(f"💾 State'ten yüklendi => -ss desteklemeyen link: {len(no_ss_urls)}, kayıtlı süre: {len(duration_cache)}")
+    except Exception as e:
+        print(f"⚠️ Ek state okuma hatası: {e}")
 
 
 def get_local_state():
@@ -135,7 +167,14 @@ def get_local_state():
 def update_local_state(index, seconds, url="", title=""):
     tmp_file = f"{STATE_FILE_NAME}.tmp"
     try:
-        data = {"last_index": int(index), "last_seconds": int(seconds), "last_url": url, "last_title": title}
+        data = {
+            "last_index": int(index),
+            "last_seconds": int(seconds),
+            "last_url": url,
+            "last_title": title,
+            "no_ss_urls": sorted(no_ss_urls),
+            "durations": dict(duration_cache)
+        }
         with open(tmp_file, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, indent=2)
             f.flush()
@@ -156,6 +195,12 @@ def _save_and_exit(signum=None, frame=None):
         p = _live_state.get("proc")
         if p is not None and p.poll() is None:
             p.kill()
+    except Exception:
+        pass
+    try:
+        pp = _live_state.get("pre")
+        if pp is not None and pp.poll() is None:
+            pp.kill()
     except Exception:
         pass
     sys.exit(0)
@@ -269,11 +314,8 @@ def start_m3u_stream():
     FAST_FAIL_THRESHOLD_SECONDS = 20
     MAX_RETRY_DELAY_SECONDS = 120
 
-    # Giriş tarafında -ss desteklemeyen URL'ler. Bunlarda çıktı tarafında seek yapılır.
-    no_ss_urls = set()
-
-    # Aynı link için süreyi tekrar tekrar ffprobe ile sorgulayıp beklememek için önbellek.
-    duration_cache = {}
+    # no_ss_urls ve duration_cache artık modül seviyesinde ve state dosyasından yüklenir.
+    load_extra_state()
 
     while True:
         playlist = get_m3u_playlist(M3U_URL)
@@ -343,15 +385,17 @@ def start_m3u_stream():
 
         # Seek stratejisi:
         # - Normal: giriş tarafında -ss + -re
-        # - Giriş -ss desteklenmiyorsa: baştan oku, çıktı tarafında -ss ile atla,
-        #   -readrate_initial_burst ile atlanan kısmı hızlı oku, sonrasını gerçek zamanlı ver.
+        # - Giriş -ss desteklenmiyorsa: önce ayrı bir FFmpeg (-c copy, kodlama YOK) kaynağı
+        #   baştan okuyup istenen saniyeye kadar çok hızlı atlar, sonrasını boruyla (pipe)
+        #   asıl kodlayıcı FFmpeg'e verir. Böylece atlanan kısım decode/filtre/encode
+        #   edilmez, bekleme sadece indirme hızı kadar olur.
         use_output_seek = (target_stream_url in no_ss_urls) and last_seconds > 0
 
         if use_output_seek:
-            print("💡 Bu kaynak giriş -ss desteklemiyor. Çıktı tarafında seek yapılacak (başa kadar okunup atlanacak).")
+            print("💡 Bu kaynak giriş -ss desteklemiyor. Hızlı kopyalama (copy) ile atlanıp yayına devam edilecek.")
             ss_arg = []
-            out_ss = ['-ss', str(int(last_seconds))]
-            rate_args = ['-readrate', '1', '-readrate_initial_burst', str(int(last_seconds) + 10)]
+            out_ss = []
+            rate_args = ['-re']
         else:
             ss_arg = ['-ss', str(int(last_seconds))] if last_seconds > 0 else []
             out_ss = []
@@ -388,6 +432,30 @@ def start_m3u_stream():
             logo1_input_index = 2
         else:
             input_args = input_options + ss_arg + rate_args + ['-i', target_stream_url]
+            audio_map = ['-map', '0:a:0?']
+            logo1_input_index = 1
+
+        pre_cmd = None
+        if use_output_seek:
+            if ";" in target_stream_url:
+                pre_inputs = input_options + ['-i', video_url] + input_options + ['-i', audio_url]
+                pre_maps = ['-map', '0:v:0', '-map', '1:a:0?']
+            else:
+                pre_inputs = input_options + ['-i', target_stream_url]
+                pre_maps = ['-map', '0:v:0', '-map', '0:a:0?']
+            pre_cmd = (
+                ['ffmpeg', '-hide_banner', '-loglevel', 'warning', '-nostdin'] +
+                pre_inputs + pre_maps +
+                ['-ss', str(int(last_seconds)),
+                 '-c', 'copy',
+                 '-avoid_negative_ts', 'make_zero',
+                 '-f', 'mpegts', 'pipe:1']
+            )
+            # Asıl kodlayıcı artık tek bir mpegts girişi okur (0:v video, 0:a ses)
+            input_args = (
+                ['-fflags', '+genpts', '-analyzeduration', '3000000', '-probesize', '3000000', '-f', 'mpegts'] +
+                rate_args + ['-i', 'pipe:0']
+            )
             audio_map = ['-map', '0:a:0?']
             logo1_input_index = 1
 
@@ -460,13 +528,27 @@ def start_m3u_stream():
 
         print("▶ FFmpeg başlatıldı, 1080p 25fps @ 2500k yayın iletiliyor...")
 
+        pre_proc = None
+        pre_tail = deque(maxlen=20)
+        if pre_cmd:
+            pre_proc = subprocess.Popen(
+                pre_cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE
+            )
+            _live_state["pre"] = pre_proc
+            threading.Thread(target=_drain_pipe, args=(pre_proc, pre_tail), daemon=True).start()
+
         process = subprocess.Popen(
             command,
+            stdin=pre_proc.stdout if pre_proc is not None else None,
             stdout=publisher.proc.stdin,
             stderr=subprocess.PIPE,
             universal_newlines=True
         )
         _live_state["proc"] = process
+        if pre_proc is not None:
+            pre_proc.stdout.close()
 
         last_save_time = time.time()
         last_dashboard_time = time.time()
@@ -500,6 +582,17 @@ def start_m3u_stream():
                         print_dashboard(film_title, current_index, len(playlist), current_stream_seconds)
                         write_step_summary(film_title, current_index, len(playlist), current_stream_seconds)
                         last_dashboard_time = now
+
+        if pre_proc is not None:
+            try:
+                if pre_proc.poll() is None:
+                    pre_proc.kill()
+                pre_proc.wait(timeout=5)
+            except Exception:
+                pass
+            _live_state["pre"] = None
+            for pl in pre_tail:
+                stderr_tail.append(f"[ön-okuma] {pl}")
 
         is_actually_finished = False
         if media_duration and current_stream_seconds >= media_duration - 15:
