@@ -260,9 +260,7 @@ def start_m3u_stream():
     FAST_FAIL_THRESHOLD_SECONDS = 20
     MAX_RETRY_DELAY_SECONDS = 120
 
-    # Bu sözlük, hangi URL'nin -ss parametresini desteklemediğini hafızada tutar.
-    # Böylece aynı film tekrar koptuğunda veya yeniden başladığında baştan -ss denemek yerine
-    # direkt 0 saniye ile (ama state'i bozmadan) hatasız başlatır.
+    # Giriş tarafında -ss desteklemeyen URL'ler. Bunlarda çıktı tarafında seek yapılır.
     no_ss_urls = set()
 
     while True:
@@ -323,16 +321,24 @@ def start_m3u_stream():
         print("=" * 60)
         print("📺 Maxanimasyon Canlı Aktarım Yayını (1080p 25fps - 2500k) Başlatılıyor")
         print(f"🎬 Oynatılan İçerik  : {film_title}")
-        
-        # Eğer bu URL daha önce -ss yüzünden patladıysa, seek yapmıyoruz ama 
-        # state'deki saniyeyi (last_seconds) koruyarak yayını başlatıyoruz!
-        if target_stream_url in no_ss_urls:
-            print("💡 Dikkat: Bu kaynak -ss desteklemiyor. Seek atlanıyor, ancak kaldığı yer korunuyor.")
+
+        # Seek stratejisi:
+        # - Normal: giriş tarafında -ss + -re
+        # - Giriş -ss desteklenmiyorsa: baştan oku, çıktı tarafında -ss ile atla,
+        #   -readrate_initial_burst ile atlanan kısmı hızlı oku, sonrasını gerçek zamanlı ver.
+        use_output_seek = (target_stream_url in no_ss_urls) and last_seconds > 0
+
+        if use_output_seek:
+            print("💡 Bu kaynak giriş -ss desteklemiyor. Çıktı tarafında seek yapılacak (başa kadar okunup atlanacak).")
             ss_arg = []
-            actual_start_seconds = last_seconds
+            out_ss = ['-ss', str(int(last_seconds))]
+            rate_args = ['-readrate', '1', '-readrate_initial_burst', str(int(last_seconds) + 10)]
         else:
-            ss_arg = ['-ss', str(last_seconds)] if last_seconds > 0 else []
-            actual_start_seconds = last_seconds
+            ss_arg = ['-ss', str(int(last_seconds))] if last_seconds > 0 else []
+            out_ss = []
+            rate_args = ['-re']
+
+        actual_start_seconds = last_seconds
 
         print(f"⏱️ Başlangıç Saniyesi: {actual_start_seconds}")
         print(f"🚀 Hedef RTMP       : {RTMP_SERVER}")
@@ -356,13 +362,13 @@ def start_m3u_stream():
             audio_url = audio_url.strip()
 
             input_args = (
-                input_options + ss_arg + ['-re', '-i', video_url] +
-                input_options + ss_arg + ['-re', '-i', audio_url]
+                input_options + ss_arg + rate_args + ['-i', video_url] +
+                input_options + ss_arg + rate_args + ['-i', audio_url]
             )
             audio_map = ['-map', '1:a:0?']
             logo1_input_index = 2
         else:
-            input_args = input_options + ss_arg + ['-re', '-i', target_stream_url]
+            input_args = input_options + ss_arg + rate_args + ['-i', target_stream_url]
             audio_map = ['-map', '0:a:0?']
             logo1_input_index = 1
 
@@ -414,7 +420,7 @@ def start_m3u_stream():
         ] + input_args + logo_inputs + [
             '-filter_complex', filter_str,
             '-map', '[v]'
-        ] + audio_map + [
+        ] + audio_map + out_ss + [
             '-c:v', 'libx264',
             '-preset', 'veryfast',
             '-pix_fmt', 'yuv420p',
@@ -497,14 +503,15 @@ def start_m3u_stream():
                     print(f"   {tail_line}")
 
             write_step_summary(film_title, current_index, len(playlist), current_stream_seconds, status="🔴 Bağlantı koptu, tekrar denenecek")
-            
-            # Eğer ilk denemede boş çıktı aldıysak (played_seconds == 0), 
-            # bu linkin -ss desteklemediğini kaydediyoruz (no_ss_urls listesine ekliyoruz).
-            # Böylece state'deki saniyeyi (last_seconds) sıfırlamadan, olduğu gibi koruyarak 
-            # bir sonraki turda seek yapmadan (0'dan akıtarak ama state'i bozmadan) devam ediyoruz.
+
             if played_seconds == 0 and last_seconds > 0:
-                print(f"⚠️ -ss parametresi bu linkte boş çıktı üretti. Bu URL için seek kalıcı olarak devre dışı bırakılıyor.")
-                no_ss_urls.add(target_stream_url)
+                if target_stream_url in no_ss_urls:
+                    # Çıktı tarafı seek de çalışmadı: yanlış sayaç göstermemek için baştan başla.
+                    print("⚠️ Çıktı tarafı seek de boş çıktı verdi. Bu içerik baştan başlatılacak.")
+                    last_seconds = 0
+                else:
+                    print("⚠️ -ss bu linkte boş çıktı üretti. Bu URL için çıktı tarafında seek denenecek.")
+                    no_ss_urls.add(target_stream_url)
             else:
                 last_seconds = current_stream_seconds
 
